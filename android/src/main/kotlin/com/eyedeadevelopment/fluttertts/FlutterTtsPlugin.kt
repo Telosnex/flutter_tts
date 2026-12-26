@@ -264,6 +264,12 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         }
 
     override fun onMethodCall(call: MethodCall, result: Result) {
+        if (call.method == "speakVerifiedOffline") {
+            // This request must never enter pendingMethodCalls, even during initialization.
+            val accepted = synchronized(this) { speakVerifiedOffline(call) }
+            result.success(if (accepted) 1 else 0)
+            return
+        }
         // If TTS is still loading
         synchronized(this@FlutterTtsPlugin) {
             if (ttsStatus == null) {
@@ -680,6 +686,48 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         data["max"] = "1.5"
         data["platform"] = "android"
         result.success(data)
+    }
+
+    private fun speakVerifiedOffline(call: MethodCall): Boolean {
+        val text = call.argument<String>("text") ?: return false
+        val expectedName = call.argument<String>("voiceName") ?: return false
+        val expectedLocale = call.argument<String>("voiceLocale") ?: return false
+        // The channel decodes small integers as Int and large ones as Long.
+        val deadline = call.argument<Number>("deadlineEpochMillis")?.toLong() ?: return false
+        if (System.currentTimeMillis() >= deadline || ttsStatus == null) return false
+        val engine = tts ?: return false
+        try {
+            val voice = if (ttsStatus == TextToSpeech.SUCCESS) engine.voice else null
+            if (voice == null) {
+                // Recover the connection for a subsequent request, not for this text.
+                context?.let {
+                    engine.shutdown()
+                    ttsStatus = null
+                    tts = TextToSpeech(it, onInitListenerWithoutCallback, selectedEngine)
+                }
+                return false
+            }
+            if (voice.name != expectedName || voice.locale.toLanguageTag() != expectedLocale ||
+                voice.isNetworkConnectionRequired ||
+                voice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true
+            ) return false
+
+            // Voice lookup is a service call and may itself have used up the admission window.
+            if (System.currentTimeMillis() >= deadline) return false
+            val id = UUID.randomUUID().toString()
+            utterances[id] = text
+            var accepted = false
+            try {
+                accepted = engine.speak(text, queueMode, bundle, id) == TextToSpeech.SUCCESS
+                return accepted
+            } finally {
+                if (!accepted) utterances.remove(id)
+            }
+        } catch (e: RuntimeException) {
+            // An engine disappearing during admission must fail closed.
+            Log.w(tag, "Could not admit verified offline speech: ${e.javaClass.simpleName}")
+            return false
+        }
     }
 
     private fun speak(text: String, focus: Boolean): Boolean {
